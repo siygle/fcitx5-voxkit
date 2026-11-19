@@ -70,6 +70,7 @@ struct Harness {
 const Key kAltR(FcitxKey_Alt_R);
 // fcitx reports the modifier state on the modifier's own release.
 const Key kAltRUp(FcitxKey_Alt_R, KeyState::Alt);
+const Key kCombo(FcitxKey_space, KeyStates{KeyState::Ctrl, KeyState::Alt});
 
 // One tick = 100 ms.
 bool tick(Harness &h) {
@@ -133,6 +134,52 @@ bool tick(Harness &h) {
         break;
     case 29:
         check(h.committed == expected, "after unregister: commits again");
+        h.committed.clear();
+        // An IM overrides the key with a combo while it is registered.
+        h.registration = h.voxkit->call<IVoxkit::registerInputMethod>(
+            h.instance->inputMethod(h.ic),
+            VoxkitRegistration{
+                [&h](InputContext *, const std::string &t) {
+                    h.handedToIm = t;
+                    return true;
+                },
+                nullptr, nullptr});
+        h.voxkit->call<IVoxkit::setInputMethodHotkeys>(
+            h.instance->inputMethod(h.ic), KeyList{kCombo});
+        h.handedToIm.clear();
+        h.key(kAltR, false);
+        check(h.aux().empty(), "override: Right Alt no longer talks");
+        h.key(kAltRUp, true);
+        h.key(kCombo, false);
+        check(h.aux().find("聆聽") != std::string::npos,
+              "override: Control+Alt+space starts, got [" + h.aux() + "]");
+        h.key(kCombo, false);  // auto-repeat keeps listening
+        check(h.aux().find("聆聽") != std::string::npos,
+              "override: combo auto-repeat keeps listening");
+        break;
+    case 33:
+        // Releasing a modifier of the combo stops it.
+        h.key(Key(FcitxKey_Control_L, KeyStates{KeyState::Ctrl, KeyState::Alt}),
+              true);
+        check(h.aux().find("辨識") != std::string::npos,
+              "override: modifier release stops, got [" + h.aux() + "]");
+        break;
+    case 37:
+        check(h.handedToIm == expected,
+              "override: transcript handed to IM, got [" + h.handedToIm + "]");
+        // Empty override list turns dictation off for that IM.
+        h.voxkit->call<IVoxkit::setInputMethodHotkeys>(
+            h.instance->inputMethod(h.ic), KeyList{});
+        h.key(kCombo, false);
+        h.key(kAltR, false);
+        check(h.aux().empty(), "empty override: dictation off");
+        h.key(kAltRUp, true);
+        // Unregistered: the override no longer applies.
+        h.registration.reset();
+        h.key(kAltR, false);
+        check(h.aux().find("聆聽") != std::string::npos,
+              "unregistered IM: module key again");
+        h.key(kAltRUp, true);  // short tap, abandoned
         h.timer->setEnabled(false);
         std::printf(failures ? "VOXKIT TESTS FAILED (%d)\n" : "VOXKIT TESTS OK\n",
                     failures);

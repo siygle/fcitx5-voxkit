@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/iniparser.h>
@@ -30,7 +31,9 @@ namespace fcitx {
 FCITX_CONFIGURATION(
     VoxkitConfig,
     Option<bool> enabled{this, "Enabled", _("Enable push-to-talk dictation"), true};
-    // Bare modifiers only: a printable key would also type a character.
+    // A lone modifier, or a combo with a modifier: a bare printable key
+    // would also type a character. Input methods may override this
+    // (setInputMethodHotkeys), e.g. from 新酷音's own settings page.
     KeyListOption hotkey{this, "Hotkey", _("Push-to-talk key (hold)"),
                          {Key("Alt_R")},
                          KeyListConstrain({KeyConstrainFlag::AllowModifierOnly,
@@ -55,6 +58,8 @@ public:
     std::unique_ptr<HandlerTableEntry<VoxkitRegistration>>
     registerInputMethod(const std::string &uniqueName,
                         VoxkitRegistration registration);
+    void setInputMethodHotkeys(const std::string &uniqueName,
+                               const KeyList &keys);
 
     // Entry points used by unit tests (no fcitx event loop needed).
     enum class Phase { Idle, Listening, Recognizing };
@@ -67,7 +72,12 @@ private:
     void abandon();
     void onVoiceEvent(const McBopomofo::VoiceEvent &event);
     void deliver(InputContext *ic, const std::string &text);
-    bool isHotkey(const Key &raw) const;
+    // The key list in effect for `ic`: its IM's override, else the config.
+    const KeyList &hotkeysFor(InputContext *ic);
+    // The configured key `event` presses, if any.
+    const Key *pressedHotkey(const KeyList &keys, const KeyEvent &event) const;
+    // Whether `event` ends the hold of `active_`.
+    bool releasesHotkey(const KeyEvent &event) const;
     VoxkitRegistration *registrationFor(InputContext *ic);
     bool imBusy(InputContext *ic);
     // Dictation UI lives in the aux area so it never fights the IM preedit.
@@ -75,11 +85,15 @@ private:
     void clearStatus(InputContext *ic);
 
     FCITX_ADDON_EXPORT_FUNCTION(Voxkit, registerInputMethod);
+    FCITX_ADDON_EXPORT_FUNCTION(Voxkit, setInputMethodHotkeys);
 
     Instance *instance_;
     VoxkitConfig config_;
     std::unique_ptr<McBopomofo::VoiceClient> client_;
     MultiHandlerTable<std::string, VoxkitRegistration> registrations_;
+    std::unordered_map<std::string, KeyList> imHotkeys_;
+    Key active_;            // the configured key that started the hold
+    KeySym activeSym_ = FcitxKey_None;  // its raw sym, for repeat/release
     std::vector<std::unique_ptr<HandlerTableEntry<EventHandler>>> watchers_;
     std::unique_ptr<EventSourceTime> hintTimer_;
 

@@ -101,13 +101,56 @@ bool Voxkit::imBusy(InputContext *ic) {
            panel.candidateList();
 }
 
-bool Voxkit::isHotkey(const Key &raw) const {
-    for (const auto &k : *config_.hotkey) {
-        if (k.isValid() && k.isModifier() && k.sym() == raw.sym()) {
-            return true;
+void Voxkit::setInputMethodHotkeys(const std::string &uniqueName,
+                                   const KeyList &keys) {
+    imHotkeys_[uniqueName] = keys;
+}
+
+const KeyList &Voxkit::hotkeysFor(InputContext *ic) {
+    // The override only counts while its input method is registered, so a
+    // stale entry from an unloaded addon never changes the key.
+    if (registrationFor(ic)) {
+        const auto *entry = instance_->inputMethodEntry(ic);
+        if (auto it = imHotkeys_.find(entry->uniqueName());
+            it != imHotkeys_.end()) {
+            return it->second;
         }
     }
-    return false;
+    return *config_.hotkey;
+}
+
+namespace {
+// A lone modifier is held to talk; anything else must be a combo with a
+// modifier, never a bare key that types text.
+bool LoneModifier(const Key &k) { return k.isModifier(); }
+bool Combo(const Key &k) { return !k.isModifier() && k.states() != 0; }
+} // namespace
+
+const Key *Voxkit::pressedHotkey(const KeyList &keys,
+                                 const KeyEvent &event) const {
+    for (const auto &k : keys) {
+        if (!k.isValid()) {
+            continue;
+        }
+        if (LoneModifier(k) ? event.rawKey().sym() == k.sym()
+                            : Combo(k) && event.key().check(k)) {
+            return &k;
+        }
+    }
+    return nullptr;
+}
+
+bool Voxkit::releasesHotkey(const KeyEvent &event) const {
+    const Key raw = event.rawKey();
+    if (LoneModifier(active_)) {
+        return raw.sym() == active_.sym();
+    }
+    // A combo stops when its key or any of its modifiers comes up.
+    if (raw.sym() == activeSym_) {
+        return true;
+    }
+    return raw.isModifier() &&
+           Key::keySymToStates(raw.sym()).testAny(active_.states());
 }
 
 bool Voxkit::onKey(KeyEvent &event) {
@@ -115,28 +158,30 @@ bool Voxkit::onKey(KeyEvent &event) {
         return false;
     }
     auto *ic = event.inputContext();
-    const bool hotkey = isHotkey(event.rawKey());
-    if (!hotkey) {
-        // Typing while holding the key cancels: avoids racing the IM.
-        if (!event.isRelease() && phase_ == Phase::Listening &&
-            ic == ic_.get()) {
-            abandon();
-        }
-        return false;
-    }
+    const bool holding = phase_ == Phase::Listening && ic == ic_.get();
     if (event.isRelease()) {
-        if (phase_ != Phase::Listening || ic != ic_.get()) {
+        if (!holding || !releasesHotkey(event)) {
             return false;
         }
         end(ic);
-        return true;
+        // Let a combo's modifier release through so the app's modifier
+        // state stays right; the hotkey's own release is ours.
+        return LoneModifier(active_) || !event.rawKey().isModifier();
     }
-    if (phase_ == Phase::Listening && ic == ic_.get()) {
-        return true;  // key auto-repeat
-    }
-    if (phase_ != Phase::Idle || Sensitive(ic)) {
+    if (holding) {
+        if (event.rawKey().sym() == activeSym_) {
+            return true;  // key auto-repeat
+        }
+        // Typing while holding the key cancels: avoids racing the IM.
+        abandon();
         return false;
     }
+    const Key *hotkey = pressedHotkey(hotkeysFor(ic), event);
+    if (!hotkey || phase_ != Phase::Idle || Sensitive(ic)) {
+        return false;
+    }
+    active_ = *hotkey;
+    activeSym_ = event.rawKey().sym();
     begin(ic);
     return phase_ == Phase::Listening;
 }
