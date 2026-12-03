@@ -52,6 +52,61 @@ pub fn clip_term(term: &str) -> String {
     term.trim().chars().take(MAX_TERM_CHARS).collect()
 }
 
+/// Longest Chinese or Japanese term, in characters, sent to a model. Names
+/// and jargon are short; anything longer is a sentence someone typed.
+pub const MAX_CJK_TERM_CHARS: usize = 8;
+
+/// Whether `term` reads as one vocabulary term and not a clause. Chinese
+/// and Japanese use no spaces, so a whole sentence can arrive as one
+/// "word" (Hex #3134: `上面很多说法，说已经看到了AGY，在开发新功能` was
+/// learned whole). A term with CJK or sentence punctuation inside, or a CJK
+/// run longer than `MAX_CJK_TERM_CHARS`, is not a term.
+pub fn is_term(term: &str) -> bool {
+    let term = term.trim();
+    if term.is_empty() {
+        return false;
+    }
+    let mut cjk = 0usize;
+    for c in term.chars() {
+        if crate::cjk::is_wide_punctuation(c)
+            || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}' | '!' | '?' | ';')
+        {
+            return false;
+        }
+        if crate::cjk::is_han(c) || crate::cjk::is_kana(c) {
+            cjk += 1;
+        }
+    }
+    cjk <= MAX_CJK_TERM_CHARS
+}
+
+/// `terms` clipped, de-duplicated (case-insensitive) and without clauses,
+/// in order.
+pub fn sanitize_terms(terms: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .iter()
+        .map(|t| clip_term(t))
+        .filter(|t| is_term(t) && seen.insert(t.to_lowercase()))
+        .collect()
+}
+
+/// The first terms, in order, that fit `max_terms` and `max_chars` (one
+/// space between terms, as transcribe.cpp joins Qwen3-ASR's vocabulary).
+pub fn terms_for(terms: &[String], max_terms: usize, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    for term in terms.iter().take(max_terms) {
+        let extra = term.chars().count() + usize::from(!out.is_empty());
+        if chars + extra > max_chars {
+            break;
+        }
+        chars += extra;
+        out.push(term.clone());
+    }
+    out
+}
+
 /// `data.txt` word column, then `plus-quick-phrases.txt`, then `plus-english.txt`.
 /// Comment lines (`#`) are skipped. The built-in 70k-word English lexicon is
 /// not read; only the user directory is.
@@ -95,7 +150,7 @@ fn push_term(terms: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
         return;
     }
     let clipped = clip_term(raw);
-    if clipped.is_empty() || !seen.insert(clipped.to_lowercase()) {
+    if !is_term(&clipped) || !seen.insert(clipped.to_lowercase()) {
         return;
     }
     terms.push(clipped);
@@ -133,6 +188,35 @@ mod tests {
         let second = prompt.split(", ").nth(1).unwrap();
         assert_eq!(second.chars().count(), MAX_TERM_CHARS);
         assert!(!second.contains("TAIL"));
+    }
+
+    #[test]
+    fn clauses_are_not_terms() {
+        // Hex #3134: a whole Chinese clause must not become a term.
+        assert!(!is_term("上面很多说法，说已经看到了AGY，在开发新功能"));
+        assert!(!is_term("今天天氣很好我們出去走走"));
+        assert!(!is_term("好的。"));
+        assert!(is_term("AGY"));
+        assert!(is_term("新酷音"));
+        assert!(is_term("中華電信"));
+        assert!(is_term("Visual Studio Code"));
+        let got = sanitize_terms(&[
+            "OpenCode".into(),
+            "opencode".into(),
+            "我說，這不是詞".into(),
+            " ".into(),
+            "新酷音".into(),
+        ]);
+        assert_eq!(got, vec!["OpenCode", "新酷音"]);
+    }
+
+    #[test]
+    fn terms_for_caps_count_and_space_joined_length() {
+        let terms: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        assert_eq!(terms_for(&terms, 24, 10_000).len(), 24);
+        // "t0 t1 t2" is 8 chars; t3 would make 11.
+        assert_eq!(terms_for(&terms, 24, 10), vec!["t0", "t1", "t2"]);
+        assert!(terms_for(&terms, 24, 0).is_empty());
     }
 
     #[test]

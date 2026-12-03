@@ -4,11 +4,15 @@
 //! are downloaded on purpose (`voxkit model install`) and are not embedded.
 
 pub mod audio;
+pub mod chunks;
+pub mod cjk;
 pub mod convert;
+pub mod echo;
 pub mod engine;
 pub mod lifecycle;
 pub mod models;
 pub mod models_ctl;
+pub mod pause;
 pub mod protocol;
 pub mod server;
 pub mod translate;

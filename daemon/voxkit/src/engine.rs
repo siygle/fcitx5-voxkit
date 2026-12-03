@@ -18,12 +18,54 @@ use crate::audio::{prepare_16k, TARGET_RATE};
 use crate::convert::maybe_convert;
 use crate::models::{self, Kind};
 use crate::vad::{self, passes_level_gate};
-use crate::vocab::prompt_for;
+use crate::vocab::{prompt_for, sanitize_terms, terms_for};
 
 pub enum Outcome {
     Text(String),
     NoSpeech,
     Cancelled,
+}
+
+/// Most vocabulary terms one Qwen3-ASR run reads through its structured
+/// vocabulary slot (Hex `MAX_QWEN_TERMS`, PR #3137).
+pub const MAX_QWEN_TERMS: usize = 24;
+
+/// What a run of one piece of audio produced, before Chinese conversion and
+/// formatting (`finish_text`).
+pub enum Piece {
+    Text(String),
+    NoSpeech,
+    Cancelled,
+}
+
+/// Chinese-English spacing for dictation output (Hex's "Space between
+/// Chinese and English", on by default). `VOXKIT_CJK_SPACING=0` turns it off.
+pub fn default_cjk_spacing() -> bool {
+    !matches!(
+        std::env::var("VOXKIT_CJK_SPACING")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// OpenCC conversion, then Chinese formatting for Chinese dictation.
+pub fn finish_text(raw: &str, language: &str, convert: &str, cjk_spacing: bool) -> String {
+    let converted = maybe_convert(raw, convert);
+    if is_chinese(language) {
+        crate::cjk::format(&converted, cjk_spacing)
+    } else {
+        converted
+    }
+}
+
+fn is_chinese(language: &str) -> bool {
+    let primary = language.trim().split(['-', '_']).next().unwrap_or("");
+    primary.is_empty()
+        || primary.eq_ignore_ascii_case("zh")
+        || primary.eq_ignore_ascii_case("yue")
+        || primary.eq_ignore_ascii_case("auto")
 }
 
 struct Asr {
@@ -34,6 +76,9 @@ struct Asr {
     context_prompt: bool,
     whisper: bool,
     vocabulary: bool,
+    /// `qwen3_asr`: takes the vocabulary as a term list and is not forced
+    /// to Chinese (see `language_hint`).
+    qwen: bool,
 }
 
 struct Vad {
@@ -57,6 +102,7 @@ impl Transcriber {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn transcribe(
         &mut self,
         pcm_any_rate: &[f32],
@@ -68,41 +114,70 @@ impl Transcriber {
         cancel: &CancelToken,
     ) -> anyhow::Result<Outcome> {
         let pcm = prepare_16k(pcm_any_rate, sample_rate);
-        if pcm.is_empty() || !passes_level_gate(&pcm, TARGET_RATE) {
-            return Ok(Outcome::NoSpeech);
+        Ok(
+            match self.transcribe_piece(&pcm, model_id, language, terms, cancel)? {
+                Piece::Text(raw) => {
+                    Outcome::Text(finish_text(&raw, language, convert, default_cjk_spacing()))
+                }
+                Piece::NoSpeech => Outcome::NoSpeech,
+                Piece::Cancelled => Outcome::Cancelled,
+            },
+        )
+    }
+
+    /// One run over 16 kHz audio: level gate, Silero trim, the model, then
+    /// vocabulary echoes dropped. The text is not converted or formatted, so
+    /// pieces of one dictation can be joined first.
+    pub fn transcribe_piece(
+        &mut self,
+        pcm: &[f32],
+        model_id: &str,
+        language: &str,
+        terms: &[String],
+        cancel: &CancelToken,
+    ) -> anyhow::Result<Piece> {
+        if pcm.is_empty() || !passes_level_gate(pcm, TARGET_RATE) {
+            return Ok(Piece::NoSpeech);
         }
         if cancel.is_cancelled() {
-            return Ok(Outcome::Cancelled);
+            return Ok(Piece::Cancelled);
         }
         self.ensure(model_id)?;
-        let speech = self.speech_slice(&pcm)?;
+        let speech = self.speech_slice(pcm)?;
         let Some(speech) = speech else {
-            return Ok(Outcome::NoSpeech);
+            return Ok(Piece::NoSpeech);
         };
         if cancel.is_cancelled() {
-            return Ok(Outcome::Cancelled);
+            return Ok(Piece::Cancelled);
         }
         let asr = self.asr.as_mut().context("ASR model was not loaded")?;
         asr.session.set_cancel_token(cancel);
-        let prompt = prompt_for(terms, crate::vocab::prompt_budget(asr.prompt_chars));
-        let text = match run(asr, &speech, language, &prompt) {
-            Err(transcribe_cpp::Error::Aborted { .. }) => return Ok(Outcome::Cancelled),
-            Err(transcribe_cpp::Error::InvalidArgument(message)) if !prompt.is_empty() => {
-                eprintln!("voxkit: prompt rejected ({message}); retrying without it");
-                match run(asr, &speech, language, "") {
+        let terms = sanitize_terms(terms);
+        let budget = crate::vocab::prompt_budget(asr.prompt_chars);
+        let vocab = if asr.qwen && asr.vocabulary {
+            Vocab::Terms(terms_for(&terms, MAX_QWEN_TERMS, budget))
+        } else {
+            Vocab::Prompt(prompt_for(&terms, budget))
+        };
+        let text = match run(asr, &speech, language, &vocab) {
+            Err(transcribe_cpp::Error::Aborted { .. }) => return Ok(Piece::Cancelled),
+            Err(transcribe_cpp::Error::InvalidArgument(message)) if !vocab.is_empty() => {
+                eprintln!("voxkit: vocabulary rejected ({message}); retrying without it");
+                match run(asr, &speech, language, &Vocab::None) {
                     Ok(text) => text,
-                    Err(transcribe_cpp::Error::Aborted { .. }) => return Ok(Outcome::Cancelled),
+                    Err(transcribe_cpp::Error::Aborted { .. }) => return Ok(Piece::Cancelled),
                     Err(err) => return Err(anyhow!(err.to_string())),
                 }
             }
             Err(err) => return Err(anyhow!(err.to_string())),
             Ok(text) => text,
         };
+        let text = crate::echo::drop_echo(text.trim(), &vocab.terms());
         let text = text.trim().to_string();
         if text.is_empty() {
-            return Ok(Outcome::NoSpeech);
+            return Ok(Piece::NoSpeech);
         }
-        Ok(Outcome::Text(maybe_convert(&text, convert)))
+        Ok(Piece::Text(text))
     }
 
     /// Load the model and run it once on silence-free noise, so the first
@@ -114,7 +189,7 @@ impl Transcriber {
             let pcm: Vec<f32> = (0..TARGET_RATE as usize)
                 .map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.01)
                 .collect();
-            let _ = run(asr, &pcm, "zh", "");
+            let _ = run(asr, &pcm, "zh", &Vocab::None);
         }
         Ok(())
     }
@@ -223,6 +298,7 @@ fn load_asr(id: &str, prompt_chars: usize, path: &Path) -> anyhow::Result<Asr> {
         session,
         context_prompt,
         vocabulary,
+        qwen: arch == "qwen3_asr",
         whisper: arch.contains("whisper"),
         id: id.to_string(),
         prompt_chars,
@@ -260,22 +336,61 @@ fn load_vad(path: &Path) -> anyhow::Result<Vad> {
     Ok(Vad { session })
 }
 
+/// What one run reads besides the audio.
+enum Vocab {
+    /// A comma-separated context prompt (Whisper, other prompt models).
+    Prompt(String),
+    /// Qwen3-ASR's structured vocabulary list (space-joined by
+    /// transcribe.cpp), not a comma prompt the model can echo as one line.
+    Terms(Vec<String>),
+    None,
+}
+
+impl Vocab {
+    fn is_empty(&self) -> bool {
+        match self {
+            Vocab::Prompt(p) => p.is_empty(),
+            Vocab::Terms(t) => t.is_empty(),
+            Vocab::None => true,
+        }
+    }
+
+    /// The terms the model was given, for the echo filter.
+    fn terms(&self) -> Vec<String> {
+        match self {
+            Vocab::Prompt(p) => crate::echo::prompt_terms(p),
+            Vocab::Terms(t) => t.clone(),
+            Vocab::None => Vec::new(),
+        }
+    }
+}
+
+/// The language hint a run passes. Chinese is not forced on Qwen3-ASR: with
+/// `language Chinese` it writes English words inside Mandarin as Hanzi; left
+/// to detect, it keeps them in Latin script (Hex PR #3137).
+fn language_hint(asr: &Asr, language: &str) -> Option<String> {
+    let language = language.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if asr.qwen && language.eq_ignore_ascii_case("zh") {
+        return None;
+    }
+    Some(language.to_string())
+}
+
 fn run(
     asr: &mut Asr,
     pcm: &[f32],
     language: &str,
-    prompt: &str,
+    vocab: &Vocab,
 ) -> Result<String, transcribe_cpp::Error> {
     let mut options = RunOptions {
-        language: if language.is_empty() {
-            None
-        } else {
-            Some(language.to_string())
-        },
+        language: language_hint(asr, language),
         timestamps: asr.timestamps,
         ..RunOptions::default()
     };
-    apply_prompt(&mut options, asr, prompt);
+    apply_vocab(&mut options, asr, vocab);
     match asr.session.run(pcm, &options) {
         Ok(transcript) => Ok(transcript.text),
         Err(transcribe_cpp::Error::Unsupported(message))
@@ -294,19 +409,26 @@ fn run(
     }
 }
 
-fn apply_prompt(options: &mut RunOptions, asr: &Asr, prompt: &str) {
-    if prompt.is_empty() {
-        return;
-    }
-    if asr.context_prompt {
-        options.prompt = Some(prompt.to_string());
-    } else if asr.whisper {
-        options.family = Some(RunExtension::Whisper(WhisperRunOptions {
-            initial_prompt: Some(prompt.to_string()),
-            ..WhisperRunOptions::default()
-        }));
-    } else if asr.vocabulary {
-        options.vocabulary = prompt.split(", ").map(str::to_string).collect();
+fn apply_vocab(options: &mut RunOptions, asr: &Asr, vocab: &Vocab) {
+    match vocab {
+        Vocab::None => {}
+        Vocab::Terms(terms) if !terms.is_empty() => {
+            options.vocabulary = terms.clone();
+        }
+        Vocab::Terms(_) => {}
+        Vocab::Prompt(prompt) if prompt.is_empty() => {}
+        Vocab::Prompt(prompt) => {
+            if asr.context_prompt {
+                options.prompt = Some(prompt.clone());
+            } else if asr.whisper {
+                options.family = Some(RunExtension::Whisper(WhisperRunOptions {
+                    initial_prompt: Some(prompt.clone()),
+                    ..WhisperRunOptions::default()
+                }));
+            } else if asr.vocabulary {
+                options.vocabulary = crate::echo::prompt_terms(prompt);
+            }
+        }
     }
 }
 

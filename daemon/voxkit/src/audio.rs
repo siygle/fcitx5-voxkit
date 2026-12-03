@@ -26,6 +26,23 @@ impl MicCapture {
         // so the full daemon path can be timed without speaking.
         if let Some(path) = std::env::var_os("VOXKIT_TEST_WAV").filter(|p| !p.is_empty()) {
             let pcm = load_wav_16k(std::path::Path::new(&path))?;
+            // VOXKIT_TEST_WAV_REALTIME=1 feeds the file at 1x speed, as a
+            // microphone would, so pause chunking can be measured.
+            if std::env::var("VOXKIT_TEST_WAV_REALTIME").is_ok_and(|v| v == "1") {
+                let samples = std::sync::Arc::new(Mutex::new(Vec::with_capacity(pcm.len())));
+                let feed = std::sync::Arc::clone(&samples);
+                std::thread::spawn(move || {
+                    for block in pcm.chunks(TARGET_RATE as usize / 50) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        lock(&feed).extend_from_slice(block);
+                    }
+                });
+                return Ok(MicCapture {
+                    stream: None,
+                    samples,
+                    rate: TARGET_RATE,
+                });
+            }
             return Ok(MicCapture {
                 stream: None,
                 samples: std::sync::Arc::new(Mutex::new(pcm)),

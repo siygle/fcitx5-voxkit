@@ -26,9 +26,10 @@ use std::time::Duration;
 use serde_json::Value;
 use transcribe_cpp::CancelToken;
 
-use crate::audio::MicCapture;
+use crate::audio::{prepare_16k, MicCapture};
+use crate::chunks::{self, Chunker};
 use crate::convert::maybe_convert;
-use crate::engine::{Outcome, Transcriber};
+use crate::engine::{self, Outcome, Piece, Transcriber};
 use crate::lifecycle::{self, Busy, Lifecycle};
 use crate::models::{self, Kind};
 use crate::models_ctl;
@@ -177,6 +178,8 @@ struct Active {
     level_thread: Option<JoinHandle<()>>,
     asr_busy: Option<Busy>,
     mt_busy: Option<Busy>,
+    /// Long dictations: pieces transcribed at pauses while recording.
+    chunker: Option<Chunker>,
 }
 
 impl Drop for Active {
@@ -539,6 +542,19 @@ fn worker_loop(
                         if mode == Mode::Translate {
                             shared.preload_mt();
                         }
+                        let chunker = chunks::enabled().then(|| {
+                            Chunker::spawn(
+                                capture.samples_handle(),
+                                capture.rate(),
+                                Arc::clone(&shared.asr),
+                                chunks::Request {
+                                    model: model.clone(),
+                                    language: language.clone(),
+                                    terms: vocabulary.clone(),
+                                    token: control.token.clone(),
+                                },
+                            )
+                        });
                         active = Some(Active {
                             req,
                             epoch,
@@ -549,6 +565,7 @@ fn worker_loop(
                             level_thread: Some(level_thread),
                             asr_busy: Some(asr_busy),
                             mt_busy,
+                            chunker,
                         });
                     }
                     Err((code, message)) => {
@@ -694,6 +711,8 @@ fn finish(
     if let Some(thread) = session.level_thread.take() {
         let _ = thread.join();
     }
+    // Before the samples are taken: waits for a chunk in flight.
+    let chunked = session.chunker.take().and_then(Chunker::finish);
     let (samples, rate) = session.capture.finish();
     drop(session);
     if control.epoch.load(Ordering::SeqCst) != epoch {
@@ -708,15 +727,28 @@ fn finish(
     };
     let outcome = {
         let mut engine = shared.asr.lock().unwrap_or_else(|e| e.into_inner());
-        engine.transcribe(
-            &samples,
-            rate,
-            model,
-            language,
-            vocabulary,
-            asr_convert,
-            &control.token,
-        )
+        match chunked {
+            Some(chunked) => transcribe_chunked(
+                &mut engine,
+                chunked,
+                &samples,
+                rate,
+                model,
+                language,
+                vocabulary,
+                asr_convert,
+                &control.token,
+            ),
+            None => engine.transcribe(
+                &samples,
+                rate,
+                model,
+                language,
+                vocabulary,
+                asr_convert,
+                &control.token,
+            ),
+        }
     };
     if control.epoch.load(Ordering::SeqCst) != epoch || control.token.is_cancelled() {
         return;
@@ -781,6 +813,58 @@ fn finish(
             writer.send(&protocol::error(req, code, &message));
         }
     }
+}
+
+/// A long dictation whose pieces up to `sealed_end` were transcribed while
+/// recording: only the tail runs now. Falls back to the whole clip when the
+/// tail fails.
+#[allow(clippy::too_many_arguments)]
+fn transcribe_chunked(
+    engine: &mut Transcriber,
+    chunked: chunks::Chunked,
+    samples: &[f32],
+    rate: u32,
+    model: &str,
+    language: &str,
+    vocabulary: &[String],
+    convert: &str,
+    token: &CancelToken,
+) -> anyhow::Result<Outcome> {
+    let pcm = prepare_16k(samples, rate);
+    if chunked.sealed_end > pcm.len() {
+        return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
+    }
+    let mut pieces = chunked.pieces;
+    match engine.transcribe_piece(
+        &pcm[chunked.sealed_end..],
+        model,
+        language,
+        vocabulary,
+        token,
+    ) {
+        Ok(Piece::Text(text)) => pieces.push(text),
+        Ok(Piece::NoSpeech) => {}
+        Ok(Piece::Cancelled) => return Ok(Outcome::Cancelled),
+        Err(err) => {
+            eprintln!("voxkit: tail chunk failed ({err:#}); transcribing whole");
+            return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
+        }
+    }
+    eprintln!(
+        "voxkit: chunked dictation: {} piece(s), tail {} ms",
+        pieces.len(),
+        (pcm.len() - chunked.sealed_end) * 1000 / crate::audio::TARGET_RATE as usize
+    );
+    let raw = crate::cjk::join_pieces(pieces.iter().map(String::as_str));
+    if raw.is_empty() {
+        return Ok(Outcome::NoSpeech);
+    }
+    Ok(Outcome::Text(engine::finish_text(
+        &raw,
+        language,
+        convert,
+        engine::default_cjk_spacing(),
+    )))
 }
 
 #[cfg(test)]

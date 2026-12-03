@@ -90,6 +90,22 @@ const SPECS: &[ModelSpec] = &[
         blurb: "Qwen3-ASR 0.6B Q8, the zh model Hex recommends. Checksum from anomalyco/hex a7548271. transcribe-cpp 0.4.1 knows the qwen3_asr architecture; this PoC has not been timed on CPU.",
     },
     ModelSpec {
+        id: "qwen3-asr-1.7b",
+        kind: Kind::Asr,
+        filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
+        url: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q8_0.gguf",
+        bytes: 2_185_030_624,
+        sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
+        prompt_chars: crate::vocab::QWEN_PROMPT_CHARS,
+        license: "see the Qwen3-ASR model card (not redistributed here)",
+        title: "Qwen3-ASR 1.7B（中文辨識，最準確，需較多記憶體）",
+        restricted: false,
+        restriction: "",
+        recommended: false,
+        runtime_bytes: 2_000_000_000,
+        blurb: "Qwen3-ASR 1.7B Q8, Hex's most accurate Chinese model (7.14% CER on FLEURS Mandarin vs 7.64% for 0.6B, about half the speed). Checksum from anomalyco/hex 5a9d956. Optional: download it from the model window if you want it.",
+    },
+    ModelSpec {
         id: "silero-vad",
         kind: Kind::Vad,
         filename: "silero-vad-v6.2-F32.gguf",
@@ -698,6 +714,10 @@ mod tests {
         }
         assert!(get("hy-mt1.5-1.8b").unwrap().restricted);
         assert!(!get("qwen3-asr-0.6b").unwrap().restricted);
+        let big = get("qwen3-asr-1.7b").unwrap();
+        assert_eq!(big.kind, Kind::Asr);
+        assert!(!big.recommended, "1.7B is offered, not chosen for the user");
+        assert_ne!(default_asr_id(), big.id);
     }
 
     #[test]
