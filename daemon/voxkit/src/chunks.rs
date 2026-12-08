@@ -138,10 +138,16 @@ fn run(
         if cut <= sealed || cut > pcm.len() {
             continue;
         }
+        // Trim excess leading/trailing quiet frames (Hex #3392, #3404) while
+        // keeping `sealed_end` in original clip coordinates so the tail starts
+        // cleanly at the pause midpoint.
+        let slice = crate::pause::trim_trailing_silence(crate::pause::trim_leading_silence(
+            pcm[sealed..cut].to_vec(),
+        ));
         let piece = {
             let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
             engine.transcribe_piece(
-                &pcm[sealed..cut],
+                &slice,
                 &request.model,
                 &request.language,
                 &request.terms,

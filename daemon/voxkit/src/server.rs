@@ -644,6 +644,15 @@ fn begin_capture(
         eprintln!("voxkit: microphone: {err:#}");
         ("no-input", "no microphone".into())
     })?;
+    if capture.is_bluetooth() {
+        // Hex #3522: wait for Bluetooth HFP switch silence to clear before
+        // signalling ready, unless cancelled while switching.
+        if !capture.wait_for_bluetooth_ready(|| {
+            control.epoch.load(Ordering::SeqCst) != epoch || control.token.is_cancelled()
+        }) {
+            return Err(("cancelled", "cancelled while microphone was starting".into()));
+        }
+    }
     writer.send(&protocol::ready(req));
     writer.send(&protocol::partial(req, "", "聆聽中"));
     let level_stop = Arc::new(AtomicBool::new(false));
@@ -834,36 +843,55 @@ fn transcribe_chunked(
     if chunked.sealed_end > pcm.len() {
         return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
     }
-    let mut pieces = chunked.pieces;
-    match engine.transcribe_piece(
-        &pcm[chunked.sealed_end..],
-        model,
-        language,
-        vocabulary,
-        token,
-    ) {
-        Ok(Piece::Text(text)) => pieces.push(text),
-        Ok(Piece::NoSpeech) => {}
-        Ok(Piece::Cancelled) => return Ok(Outcome::Cancelled),
-        Err(err) => {
-            eprintln!("voxkit: tail chunk failed ({err:#}); transcribing whole");
-            return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
-        }
+    let pieces = chunked.pieces;
+    let tail_raw = &pcm[chunked.sealed_end..];
+    let tail_has_audio = !tail_raw.is_empty() && crate::vad::passes_level_gate(tail_raw, crate::audio::TARGET_RATE);
+    // Hex #3582: if any pre-seam chunk ended in `?` / `？`, text alone cannot
+    // tell a real question from a split clause, so decode the whole clip.
+    if crate::pause_casing::asks_before_a_seam(&pieces, tail_has_audio) {
+        eprintln!("voxkit: pause chunk ended in a question mark; transcribing whole");
+        return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
     }
+    let tail_trimmed = if tail_has_audio {
+        crate::pause::trim_leading_silence(tail_raw.to_vec())
+    } else {
+        Vec::new()
+    };
+    let tail_text = if tail_trimmed.is_empty() {
+        String::new()
+    } else {
+        match engine.transcribe_piece(&tail_trimmed, model, language, vocabulary, token) {
+            Ok(Piece::Text(text)) => text,
+            Ok(Piece::NoSpeech) => String::new(),
+            Ok(Piece::Cancelled) => return Ok(Outcome::Cancelled),
+            Err(err) => {
+                eprintln!("voxkit: tail chunk failed ({err:#}); transcribing whole");
+                return engine.transcribe(
+                    samples, rate, model, language, vocabulary, convert, token,
+                );
+            }
+        }
+    };
+    // Re-check #3582 in case the tail turned out to be silent (last piece is now final).
+    if tail_text.is_empty() && crate::pause_casing::asks_before_a_seam(&pieces, false) {
+        eprintln!("voxkit: pause chunk ended in a question mark; transcribing whole");
+        return engine.transcribe(samples, rate, model, language, vocabulary, convert, token);
+    }
+    let piece_count = pieces.len() + usize::from(!tail_text.is_empty());
     eprintln!(
-        "voxkit: chunked dictation: {} piece(s), tail {} ms",
-        pieces.len(),
+        "voxkit: chunked dictation: {piece_count} piece(s), tail {} ms",
         (pcm.len() - chunked.sealed_end) * 1000 / crate::audio::TARGET_RATE as usize
     );
-    let raw = crate::cjk::join_pieces(pieces.iter().map(String::as_str));
+    let raw = crate::pause_casing::join_transcripts(pieces, &tail_text, vocabulary);
     if raw.is_empty() {
         return Ok(Outcome::NoSpeech);
     }
-    Ok(Outcome::Text(engine::finish_text(
+    Ok(Outcome::Text(engine::finish_text_with_terms(
         &raw,
         language,
         convert,
         engine::default_cjk_spacing(),
+        vocabulary,
     )))
 }
 

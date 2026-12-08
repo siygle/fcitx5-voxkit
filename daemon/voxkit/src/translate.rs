@@ -282,6 +282,9 @@ pub fn finish(
             }
             let text = match target {
                 Some(t) if t.traditional => convert(&text, "s2twp"),
+                Some(t) if crate::english_casing::is_english(t.code) => {
+                    crate::english_casing::apply(&text, t.code, &[])
+                }
                 _ => text,
             };
             Outcome {

@@ -46,6 +46,46 @@ pub fn drop_echo(text: &str, terms: &[String]) -> String {
     strip_edge_echo_clauses(text, &terms).unwrap_or_else(|| text.to_string())
 }
 
+/// Stock phrases Whisper/ASR invents for a near-silent clip with no speech in
+/// it (Hex #3575): a breath or room noise left after the last pause decodes as
+/// "Thank you." or "Okay.". Real speech says these too, so they are only
+/// dropped as the whole text of a piece the speech detector heard nothing in.
+const SILENCE_PHRASES: &[&str] = &[
+    "Thank you",
+    "Thank you very much",
+    "Thank you so much",
+    "Thank you for watching",
+    "Thanks for watching",
+    "Thanks",
+    "Okay",
+    "OK",
+    "Bye",
+    "Bye bye",
+    "You",
+];
+
+/// Whether `text` is nothing but one of [`SILENCE_PHRASES`], matched on its
+/// letters and digits alone, case-insensitively.
+pub fn is_silence_phrase(text: &str) -> bool {
+    let candidate = normalize_chunk(text);
+    if candidate.is_empty() {
+        return false;
+    }
+    SILENCE_PHRASES
+        .iter()
+        .any(|phrase| normalize_chunk(phrase) == candidate)
+}
+
+/// Drops the decode of a piece the speech detector heard nothing in when it is
+/// only a stock silence hallucination phrase (Hex #3575).
+pub fn drop_silence_phrase(unheard: bool, text: String) -> String {
+    if unheard && is_silence_phrase(&text) {
+        String::new()
+    } else {
+        text
+    }
+}
+
 /// A comma-separated context prompt split into its terms.
 pub fn prompt_terms(prompt: &str) -> Vec<String> {
     prompt
@@ -260,5 +300,17 @@ mod tests {
     fn no_terms_no_change() {
         assert_eq!(drop_echo("你好", &[]), "你好");
         assert_eq!(prompt_terms("a, b，c、 "), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn silence_phrases_match_only_as_whole_text() {
+        assert!(is_silence_phrase(" Thank you."));
+        assert!(is_silence_phrase("Okay."));
+        assert!(is_silence_phrase("thanks for watching!"));
+        assert!(!is_silence_phrase(""));
+        assert!(!is_silence_phrase("Okay, let's go."));
+        assert!(!is_silence_phrase("明天見。Thank you."));
+        assert_eq!(drop_silence_phrase(true, " Thank you.".into()), "");
+        assert_eq!(drop_silence_phrase(false, "Thank you.".into()), "Thank you.");
     }
 }

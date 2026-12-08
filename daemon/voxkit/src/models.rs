@@ -317,8 +317,9 @@ pub fn install_with(
     eprintln!("voxkit: license: {}", spec.license);
     let partial = store.join(format!("{}.partial", spec.filename));
     let mut shown = 0u64;
+    let url = crate::hf_endpoint::resolve(spec.url);
     fetch(
-        spec.url,
+        &url,
         &partial,
         spec.bytes,
         &mut |got| {

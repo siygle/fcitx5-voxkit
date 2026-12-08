@@ -284,8 +284,9 @@ fn run_download(store: PathBuf, id: String) {
         let dest = models::path_for(&store, spec);
         let partial = store.join(format!("{}.partial", spec.filename));
         let bytes = spec.bytes;
+        let url = crate::hf_endpoint::resolve(spec.url);
         models::fetch(
-            spec.url,
+            &url,
             &partial,
             bytes,
             &mut |got| {
