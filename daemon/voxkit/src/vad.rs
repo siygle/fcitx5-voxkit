@@ -10,11 +10,14 @@ pub fn rms_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return -100.0;
     }
+    let count = samples.len() as f32;
+    let mean = samples.iter().sum::<f32>() / count;
     let mut sum = 0.0f32;
-    for sample in samples {
-        sum += sample * sample;
+    for &sample in samples {
+        let centered = sample - mean;
+        sum += centered * centered;
     }
-    let rms = (sum / samples.len() as f32).sqrt();
+    let rms = (sum / count).sqrt();
     if rms < 1.0e-8 {
         -100.0
     } else {

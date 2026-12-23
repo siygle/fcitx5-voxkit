@@ -37,9 +37,16 @@ use crate::protocol::{self, Command, Mode};
 use crate::translate::{self, Translator};
 use crate::vad::rms_dbfs;
 
-/// Audio kept after the key is released (the last syllable is often still
-/// being spoken). 120 ms measured enough for push-to-talk; was 200 ms.
-const TAIL: Duration = Duration::from_millis(120);
+/// Audio kept after stop arrives (the last syllable is often still being
+/// spoken plus CoreAudio buffer latency). Configurable via VOXKIT_TAIL_MS.
+fn capture_tail() -> Duration {
+    let ms = std::env::var("VOXKIT_TAIL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(40, 500))
+        .unwrap_or(180);
+    Duration::from_millis(ms)
+}
 
 struct Writer {
     inner: Mutex<BufWriter<UnixStream>>,
@@ -60,6 +67,9 @@ struct Control {
     /// Bumped on start and on cancel. Stop commits only when this still equals
     /// the epoch captured as recording began.
     epoch: AtomicU64,
+    /// Most recent request id cancelled by the reader thread, so a queued Start
+    /// for an already-cancelled request never opens the microphone.
+    cancelled_req: AtomicU64,
     token: CancelToken,
     /// Non-zero asks the translation plugin to stop.
     mt_cancel: AtomicI32,
@@ -335,6 +345,7 @@ fn handle_client(stream: UnixStream, default_model: &str, shared: Models) -> any
     });
     let control = Arc::new(Control {
         epoch: AtomicU64::new(0),
+        cancelled_req: AtomicU64::new(0),
         token: CancelToken::new(),
         mt_cancel: AtomicI32::new(0),
     });
@@ -373,6 +384,11 @@ fn handle_client(stream: UnixStream, default_model: &str, shared: Models) -> any
                 mode,
                 target,
             }) => {
+                // Immediately abort any slow in-flight turn so the new Start
+                // does not queue behind it.
+                control.epoch.fetch_add(1, Ordering::SeqCst);
+                control.token.cancel();
+                control.mt_cancel.store(1, Ordering::SeqCst);
                 if tx
                     .send(Job::Start {
                         req,
@@ -394,6 +410,7 @@ fn handle_client(stream: UnixStream, default_model: &str, shared: Models) -> any
                 }
             }
             Ok(Command::Cancel { req }) => {
+                control.cancelled_req.fetch_max(req, Ordering::SeqCst);
                 control.epoch.fetch_add(1, Ordering::SeqCst);
                 control.token.cancel();
                 control.mt_cancel.store(1, Ordering::SeqCst);
@@ -507,6 +524,9 @@ fn worker_loop(
                 target,
             } => {
                 active = None;
+                if req != 0 && control.cancelled_req.load(Ordering::SeqCst) >= req {
+                    continue;
+                }
                 if !terms.is_empty() {
                     vocabulary = terms;
                 }
@@ -568,6 +588,7 @@ fn worker_loop(
                             chunker,
                         });
                     }
+                    Err(("cancelled", _)) => {}
                     Err((code, message)) => {
                         writer.send(&protocol::error(req, code, &message));
                     }
@@ -706,7 +727,7 @@ fn finish(
     let req = session.req;
     let mode = session.mode;
     let target = std::mem::take(&mut session.target);
-    let steps = (TAIL.as_millis() / 20) as u32;
+    let steps = (capture_tail().as_millis() / 20) as u32;
     for _ in 0..steps {
         if control.epoch.load(Ordering::SeqCst) != epoch {
             return;

@@ -13,11 +13,13 @@ pub const MAX_TERM_CHARS: usize = 64;
 pub const MAX_TERMS: usize = 200;
 pub const WHISPER_PROMPT_CHARS: usize = 500;
 pub const QWEN_PROMPT_CHARS: usize = 1000;
-/// Default prompt budget actually used. The prompt is decoded as context on
-/// every run: on an Intel Core Ultra 5 135U (CPU, 8 threads) a 5 s clip took
-/// 780 ms with no prompt, +90 ms at 39 chars, +310 ms at 81, +610 ms at 162
-/// and +1250 ms at 325. 40 chars keeps names useful and latency close to Hex.
+/// Default prompt budget actually used. On CPU, a long prompt adds noticeable
+/// prefill latency (~90 ms at 39 chars on Intel Core Ultra 5 135U); on macOS
+/// Metal GPU, 120 chars costs < 10 ms and fits ~20–24 user custom terms.
 /// Override with VOXKIT_PROMPT_CHARS (0 disables the prompt).
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PROMPT_CHARS: usize = 120;
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_PROMPT_CHARS: usize = 40;
 
 pub fn prompt_budget(model_limit: usize) -> usize {

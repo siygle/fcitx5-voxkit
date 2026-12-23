@@ -379,7 +379,10 @@ impl Transcriber {
             .iter()
             .map(|segment| (segment.start_sample, segment.end_sample))
             .collect();
-        if let Some((start, end)) = vad::span_bounds(pcm.len(), &spans, TARGET_RATE as usize / 10) {
+        // Keep 250 ms padding around Silero speech spans so unvoiced initial
+        // consonants (aspirated stops/sibilants) and soft word tails are not
+        // clipped.
+        if let Some((start, end)) = vad::span_bounds(pcm.len(), &spans, TARGET_RATE as usize / 4) {
             return Ok(SpeechGate::Speech(pcm[start..end].to_vec()));
         }
         // Hex #3575: Silero alone can miss a very short/soft trailing word.

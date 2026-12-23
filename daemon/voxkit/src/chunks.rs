@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use transcribe_cpp::CancelToken;
 
-use crate::audio::TARGET_RATE;
+use crate::audio::{sinc_input_radius, sinc_sample_at, DcBlocker, TARGET_RATE};
 use crate::engine::{Piece, Transcriber};
 use crate::pause::PauseSegmenter;
 
@@ -120,6 +120,7 @@ fn run(
     state: Arc<Mutex<State>>,
 ) {
     let mut segmenter = PauseSegmenter::new();
+    let mut dc = DcBlocker::default();
     let mut pcm: Vec<f32> = Vec::new();
     let mut sealed = 0usize;
     while !stop.load(Ordering::SeqCst) {
@@ -130,7 +131,7 @@ fn run(
         let before = pcm.len();
         {
             let guard = samples.lock().unwrap_or_else(|e| e.into_inner());
-            resample_more(&guard, rate, &mut pcm);
+            resample_more(&guard, rate, &mut dc, &mut pcm);
         }
         let Some(cut) = segmenter.push(&pcm[before..]) else {
             continue;
@@ -174,33 +175,32 @@ fn run(
 }
 
 /// Appends to `out` the 16 kHz samples of `input` (device rate `rate`) that
-/// `audio::prepare_16k` would produce at the same indices, for every index
-/// whose right neighbour has arrived.
-fn resample_more(input: &[f32], rate: u32, out: &mut Vec<f32>) {
+/// `audio::prepare_16k` produces at the same indices, for every index whose
+/// full anti-aliasing kernel window has arrived.
+fn resample_more(input: &[f32], rate: u32, dc: &mut DcBlocker, out: &mut Vec<f32>) {
     if input.is_empty() || rate == 0 {
         return;
     }
     let to = TARGET_RATE;
     if rate == to {
-        // prepare_16k copies the input; the last sample may still grow
-        // a neighbour, so it waits like the interpolated case.
         let end = input.len().saturating_sub(1);
         if out.len() < end {
-            out.extend(input[out.len()..end].iter().map(|s| s.clamp(-1.0, 1.0)));
+            for &s in &input[out.len()..end] {
+                out.push(dc.process(s));
+            }
         }
         return;
     }
+    let radius = sinc_input_radius(rate, to);
     let last = input.len() - 1;
     loop {
         let index = out.len();
         let position = index as f64 * rate as f64 / to as f64;
-        let left = position.floor() as usize;
-        if left + 1 > last {
+        if position.ceil() as usize + radius > last {
             break;
         }
-        let frac = (position - left as f64) as f32;
-        let sample = input[left] + (input[left + 1] - input[left]) * frac;
-        out.push(sample.clamp(-1.0, 1.0));
+        let sample = sinc_sample_at(input, position, rate, to);
+        out.push(dc.process(sample));
     }
 }
 
@@ -216,13 +216,19 @@ mod tests {
                 .map(|i| ((i as f32) * 0.013).sin() * 1.2)
                 .collect();
             let whole = prepare_16k(&input, rate);
+            let mut dc = DcBlocker::default();
             let mut out = Vec::new();
             for end in (1_000..=input.len()).step_by(1_000).chain([input.len()]) {
-                resample_more(&input[..end], rate, &mut out);
+                resample_more(&input[..end], rate, &mut dc, &mut out);
             }
             assert!(!out.is_empty(), "{rate}");
             assert!(out.len() <= whole.len(), "{rate}");
-            assert_eq!(&whole[..out.len()], &out[..], "{rate} Hz prefix differs");
+            for (i, (&a, &b)) in whole[..out.len()].iter().zip(&out).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "{rate} Hz prefix differs at {i}: whole={a} inc={b}"
+                );
+            }
         }
     }
 }

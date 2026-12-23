@@ -15,6 +15,7 @@
 //!   (moves the ALSA default stream via `pactl`) and deduplicated busy-device
 //!   warnings.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -138,7 +139,14 @@ pub struct MicCapture {
     samples: Arc<Mutex<Vec<f32>>>,
     rate: u32,
     bluetooth: bool,
+    errored: Arc<AtomicBool>,
 }
+
+/// Number of attempts to open and start CoreAudio/ALSA capture when a device
+/// is transiently busy (e.g. another dictation app releasing or switching
+/// sample rates).
+const OPEN_ATTEMPTS: usize = 3;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(80);
 
 impl MicCapture {
     pub fn start() -> anyhow::Result<Self> {
@@ -160,6 +168,7 @@ impl MicCapture {
                     samples,
                     rate: TARGET_RATE,
                     bluetooth: false,
+                    errored: Arc::new(AtomicBool::new(false)),
                 });
             }
             return Ok(MicCapture {
@@ -167,9 +176,26 @@ impl MicCapture {
                 samples: Arc::new(Mutex::new(pcm)),
                 rate: TARGET_RATE,
                 bluetooth: false,
+                errored: Arc::new(AtomicBool::new(false)),
             });
         }
 
+        let mut last_err = None;
+        for attempt in 0..OPEN_ATTEMPTS {
+            match Self::start_once() {
+                Ok(cap) => return Ok(cap),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < OPEN_ATTEMPTS {
+                        std::thread::sleep(OPEN_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("no default input device")))
+    }
+
+    fn start_once() -> anyhow::Result<Self> {
         let host = cpal::default_host();
         let wanted = std::env::var("VOXKIT_INPUT_DEVICE")
             .ok()
@@ -227,14 +253,39 @@ impl MicCapture {
         let samples = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 2)));
         let cap = rate as usize * MAX_CAPTURE_SECS as usize;
         let samples_cb = Arc::clone(&samples);
+        let errored = Arc::new(AtomicBool::new(false));
+        let errored_cb = Arc::clone(&errored);
         let stream = match format {
-            SampleFormat::F32 => build::<f32>(&device, &config, channels, cap, samples_cb, |s| s)?,
-            SampleFormat::I16 => build::<i16>(&device, &config, channels, cap, samples_cb, |s| {
-                s as f32 / 32768.0
-            })?,
-            SampleFormat::U16 => build::<u16>(&device, &config, channels, cap, samples_cb, |s| {
-                (s as f32 - 32768.0) / 32768.0
-            })?,
+            SampleFormat::F32 => {
+                build::<f32>(&device, &config, channels, cap, samples_cb, errored_cb, |s| s)?
+            }
+            SampleFormat::I16 => build::<i16>(
+                &device,
+                &config,
+                channels,
+                cap,
+                samples_cb,
+                errored_cb,
+                |s| s as f32 / 32768.0,
+            )?,
+            SampleFormat::I32 => build::<i32>(
+                &device,
+                &config,
+                channels,
+                cap,
+                samples_cb,
+                errored_cb,
+                |s| (s as f64 / 2_147_483_648.0) as f32,
+            )?,
+            SampleFormat::U16 => build::<u16>(
+                &device,
+                &config,
+                channels,
+                cap,
+                samples_cb,
+                errored_cb,
+                |s| (s as f32 - 32768.0) / 32768.0,
+            )?,
             other => anyhow::bail!("unsupported capture format {other:?}"),
         };
         stream.play().context("start microphone")?;
@@ -254,7 +305,12 @@ impl MicCapture {
             samples,
             rate,
             bluetooth,
+            errored,
         })
+    }
+
+    pub fn stream_errored(&self) -> bool {
+        self.errored.load(Ordering::Relaxed)
     }
 
     pub fn rate(&self) -> u32 {
@@ -421,6 +477,7 @@ fn build<T>(
     channels: usize,
     cap: usize,
     samples: Arc<Mutex<Vec<f32>>>,
+    errored: Arc<AtomicBool>,
     to_f32: fn(T) -> f32,
 ) -> anyhow::Result<Stream>
 where
@@ -445,7 +502,10 @@ where
                     buf.push(sum / channels as f32);
                 }
             },
-            |err| eprintln!("voxkit: microphone error: {err}"),
+            move |err| {
+                errored.store(true, Ordering::Relaxed);
+                eprintln!("voxkit: microphone error: {err}");
+            },
             None,
         )
         .context("open microphone stream")?;
@@ -470,13 +530,132 @@ pub fn load_wav_16k(path: &std::path::Path) -> anyhow::Result<Vec<f32>> {
         }
     };
     let mono = downmix(&interleaved, spec.channels as usize);
-    Ok(resample_linear(&mono, spec.sample_rate, TARGET_RATE))
+    Ok(prepare_16k(&mono, spec.sample_rate))
+}
+
+/// First-order DC-blocking high-pass filter (~12.7 Hz cutoff at 16 kHz).
+/// Strips built-in mic DC offsets and sub-20 Hz rumble before Silero VAD and
+/// Qwen3-ASR's mel filterbank.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcBlocker {
+    prev_x: f32,
+    prev_y: f32,
+}
+
+impl DcBlocker {
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = x - self.prev_x + 0.995 * self.prev_y;
+        self.prev_x = x;
+        self.prev_y = y;
+        y.clamp(-1.0, 1.0)
+    }
+}
+
+/// Half-width in output-domain lobes for Blackman-windowed sinc resampling.
+/// 6 lobes (~37 taps at 48->16 kHz) gives >65 dB stopband rejection without
+/// adding external crate dependencies.
+const SINC_LOBES: usize = 6;
+const SINC_CUTOFF: f64 = 0.90;
+
+/// Maximum input sample radius needed on each side of a resampled position.
+pub fn sinc_input_radius(from: u32, to: u32) -> usize {
+    if from == 0 || to == 0 || from == to {
+        return 0;
+    }
+    let scale = (from as f64 / to as f64).max(1.0);
+    (SINC_LOBES as f64 * scale).ceil() as usize
+}
+
+/// Computes one anti-aliased Blackman-windowed sinc sample at input `position`.
+pub fn sinc_sample_at(input: &[f32], position: f64, from: u32, to: u32) -> f32 {
+    let scale = (from as f64 / to as f64).max(1.0);
+    let cutoff = SINC_CUTOFF / scale;
+    let half = SINC_LOBES as f64 * scale;
+    let center = position.floor() as isize;
+    let lo = (position - half).ceil() as isize;
+    let hi = (position + half).floor() as isize;
+    let last = (input.len() - 1) as isize;
+    let mut acc = 0.0f64;
+    let mut wsum = 0.0f64;
+    for i in lo..=hi {
+        let idx = i.clamp(0, last) as usize;
+        let dx = position - i as f64;
+        if dx.abs() > half {
+            continue;
+        }
+        let x = std::f64::consts::PI * cutoff * dx;
+        let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
+        // Blackman window over [-half, +half].
+        let u = (dx + half) / (2.0 * half);
+        let win = 0.42
+            - 0.5 * (2.0 * std::f64::consts::PI * u).cos()
+            + 0.08 * (4.0 * std::f64::consts::PI * u).cos();
+        let w = sinc * win;
+        acc += input[idx] as f64 * w;
+        wsum += w;
+    }
+    let _ = center;
+    if wsum.abs() > 1e-12 {
+        (acc / wsum) as f32
+    } else {
+        input[(position.round() as isize).clamp(0, last) as usize]
+    }
+}
+
+/// Anti-aliased windowed-sinc resampler. Fast-paths exact integer decimation
+/// (e.g. 48 kHz -> 16 kHz on macOS microphones) by precomputing the symmetric
+/// FIR kernel once.
+pub fn resample_sinc(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if input.is_empty() || from == 0 || to == 0 || from == to {
+        return input.to_vec();
+    }
+    let out_len = ((input.len() as u64) * (to as u64) / (from as u64)) as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(out_len);
+    if from > to && from % to == 0 {
+        let factor = (from / to) as usize;
+        let half = SINC_LOBES * factor;
+        let cutoff = SINC_CUTOFF / factor as f64;
+        let mut kernel = Vec::with_capacity(2 * half + 1);
+        let mut wsum = 0.0f64;
+        for k in -(half as isize)..=(half as isize) {
+            let x = std::f64::consts::PI * cutoff * k as f64;
+            let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
+            let u = (k as f64 + half as f64) / (2.0 * half as f64);
+            let win = 0.42
+                - 0.5 * (2.0 * std::f64::consts::PI * u).cos()
+                + 0.08 * (4.0 * std::f64::consts::PI * u).cos();
+            let w = sinc * win;
+            kernel.push(w);
+            wsum += w;
+        }
+        let kernel: Vec<f32> = kernel.into_iter().map(|w| (w / wsum) as f32).collect();
+        let last = (input.len() - 1) as isize;
+        for index in 0..out_len {
+            let center = (index * factor) as isize;
+            let mut acc = 0.0f32;
+            for (t, &w) in kernel.iter().enumerate() {
+                let pos = (center + t as isize - half as isize).clamp(0, last) as usize;
+                acc += input[pos] * w;
+            }
+            out.push(acc);
+        }
+        return out;
+    }
+    for index in 0..out_len {
+        let position = index as f64 * from as f64 / to as f64;
+        out.push(sinc_sample_at(input, position, from, to));
+    }
+    out
 }
 
 pub fn prepare_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
-    let mut pcm = resample_linear(samples, sample_rate, TARGET_RATE);
+    let mut pcm = resample_sinc(samples, sample_rate, TARGET_RATE);
+    let mut dc = DcBlocker::default();
     for sample in &mut pcm {
-        *sample = sample.clamp(-1.0, 1.0);
+        *sample = dc.process(*sample);
     }
     pcm
 }
@@ -540,6 +719,31 @@ mod tests {
         let output = resample_linear(&input, 48_000, 16_000);
         assert_eq!(output.len(), 1600);
         assert_eq!(resample_linear(&input, 16_000, 16_000).len(), input.len());
+        assert_eq!(resample_sinc(&input, 48_000, 16_000).len(), 1600);
+    }
+
+    #[test]
+    fn sinc_resampler_attenuates_high_frequency_aliasing() {
+        // 15 kHz tone at 48 kHz is above 16 kHz Nyquist (8 kHz): linear
+        // decimation aliases it cleanly to 1 kHz at full amplitude (~0.707 RMS),
+        // whereas the windowed-sinc resampler must attenuate it heavily.
+        let n = 48_000;
+        let high: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * 15_000.0 * std::f32::consts::TAU / 48_000.0).sin())
+            .collect();
+        let aliased = resample_linear(&high, 48_000, 16_000);
+        let filtered = resample_sinc(&high, 48_000, 16_000);
+        let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt();
+        assert!(rms(&aliased[100..15_900]) > 0.5);
+        assert!(rms(&filtered[100..15_900]) < 0.01);
+    }
+
+    #[test]
+    fn prepare_16k_strips_dc_offset() {
+        let dc = vec![0.35f32; 48_000];
+        let out = prepare_16k(&dc, 48_000);
+        let tail_mean = out[8_000..].iter().sum::<f32>() / (out.len() - 8_000) as f32;
+        assert!(tail_mean.abs() < 1e-3, "tail_mean={tail_mean}");
     }
 
     #[test]
